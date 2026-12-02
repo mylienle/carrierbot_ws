@@ -30,6 +30,7 @@ setup(
             'rfid_publisher = carrierbot_mqtt.rfid_publisher:main',
             'location_publisher = carrierbot_mqtt.location_publisher:main',
             'velocity_publisher = carrierbot_mqtt.velocity_publisher:main',
+            'robot_manager = carrierbot_mqtt.robot_manager:main',
         ],
     },
 )

@@ -18,6 +18,8 @@ MQTT_TOPICS = {
     "telemetry": "robot/telemetry",
     "xoay": "robot/xoay",
     "drive_mode": "robot/drive_mode",
+    "cmd": "robot/cmd",  # GUI -> robot_manager: start/stop the robot launch
+    "state": "robot/state",  # robot_manager -> GUI (retained)
 }
 
 MQTT_QOS = 0
