@@ -58,6 +58,8 @@ MAPPING_STARTUP_SECONDS = 8.0
 # New map names: letters, digits, _ and -, so the name is always a plain file name
 MAP_NAME_PATTERN = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
 SAVE_TIMEOUT = 30.0
+# map_saver_cli waits this long for a /map message (Foxy parameter, milliseconds)
+SAVE_MAP_TIMEOUT_MS = 10000
 SAVE_ATTEMPTS = 3
 STOP_SIGINT_TIMEOUT = 20.0
 STOP_SIGTERM_TIMEOUT = 5.0
@@ -345,7 +347,11 @@ class RobotManager:
 
     def run_map_saver(self, name):
         path = os.path.join(self.maps_dir, name)
-        command = ['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', path]
+        # Foxy map_saver defaults: volatile /map subscription and a 2 s timeout. slam_toolbox
+        # publishes /map only every 5 s (transient local), so take the latched map and wait longer.
+        command = ['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', path,
+                   '--ros-args', '-p', 'map_subscribe_transient_local:=true',
+                   '-p', f'save_map_timeout:={SAVE_MAP_TIMEOUT_MS}']
         reason = ''
         for attempt in range(1, SAVE_ATTEMPTS + 1):
             log(f'Saving map (attempt {attempt}): {" ".join(command)}')
@@ -353,8 +359,13 @@ class RobotManager:
                 result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         stdin=subprocess.DEVNULL, timeout=SAVE_TIMEOUT,
                                         universal_newlines=True)
-                lines = (result.stdout or '').strip().splitlines()
-                reason = lines[-1] if lines else f'exit code {result.returncode}'
+                output = (result.stdout or '').strip()
+                if output:
+                    log(f'map_saver_cli output:\n{output}')
+                lines = output.splitlines()
+                # The last line is always "Destroying"; report the line that says what failed
+                errors = [line for line in lines if 'ERROR' in line or 'Failed' in line]
+                reason = (errors or lines or [f'exit code {result.returncode}'])[-1]
                 if result.returncode == 0 and os.path.isfile(path + '.yaml'):
                     self.finish_save(name, True, f'Saved map {name}')
                     return
