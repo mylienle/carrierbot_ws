@@ -20,6 +20,8 @@ MQTT_TOPICS = {
     "drive_mode": "robot/drive_mode",
     "cmd": "robot/cmd",  # GUI -> robot_manager: start/stop the robot launch
     "state": "robot/state",  # robot_manager -> GUI (retained)
+    "scan_map": "robot/scan_map",  # map_stream -> GUI: map image while scanning
+    "scan_pose": "robot/scan_pose",  # map_stream -> GUI: robot pose on that map
 }
 
 MQTT_QOS = 0

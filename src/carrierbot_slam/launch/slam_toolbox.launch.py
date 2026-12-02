@@ -28,6 +28,8 @@ def generate_launch_description():
     scan_mode = LaunchConfiguration("scan_mode")
 
     slam_config = LaunchConfiguration("slam_config")
+    use_rviz = LaunchConfiguration("use_rviz")
+    stream_map = LaunchConfiguration("stream_map")
 
     # ========================
     # Declare Arguments
@@ -91,6 +93,19 @@ def generate_launch_description():
             "config",
             "mapper_params_online_async.yaml"
         )
+    )
+
+    # robot_manager starts this launch without a display, and the GUI shows the map instead
+    use_rviz_arg = DeclareLaunchArgument(
+        "use_rviz",
+        default_value="true",
+        description="Open RViz (set false when there is no display)"
+    )
+
+    stream_map_arg = DeclareLaunchArgument(
+        "stream_map",
+        default_value="false",
+        description="Send the map being built and the robot pose to the GUI over MQTT"
     )
 
     # ========================
@@ -235,6 +250,16 @@ def generate_launch_description():
             )
         ],
         output="screen",
+        condition=IfCondition(use_rviz),
+    )
+
+    # Map being built -> MQTT robot/scan_map, robot pose -> robot/scan_pose (for the GUI)
+    map_stream = Node(
+        package="carrierbot_mqtt",
+        executable="map_stream",
+        name="mqtt_map_stream",
+        output="screen",
+        condition=IfCondition(stream_map),
     )
 
     # ========================
@@ -254,6 +279,8 @@ def generate_launch_description():
         angle_compensate_arg,
         scan_mode_arg,
         slam_config_arg,
+        use_rviz_arg,
+        stream_map_arg,
 
         # 1. TF + control
         robot_state_publisher,
@@ -281,5 +308,11 @@ def generate_launch_description():
         TimerAction(
             period=7.0,
             actions=[rviz]
+        ),
+
+        # 6. Map stream to the GUI
+        TimerAction(
+            period=7.0,
+            actions=[map_stream]
         ),
     ])

@@ -31,6 +31,7 @@ setup(
             'location_publisher = carrierbot_mqtt.location_publisher:main',
             'velocity_publisher = carrierbot_mqtt.velocity_publisher:main',
             'robot_manager = carrierbot_mqtt.robot_manager:main',
+            'map_stream = carrierbot_mqtt.map_stream:main',
         ],
     },
 )

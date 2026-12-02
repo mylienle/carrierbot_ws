@@ -7,12 +7,19 @@ Run it once on the Jetson in a terminal where ROS 2 and the workspace are source
 
 The GUI then sends JSON commands on robot/cmd:
     {"cmd": "start_nav", "map": "new_map2"}   start real_robot.launch.py with that map
+    {"cmd": "start_mapping"}                  start slam_toolbox.launch.py to scan a new map
+                                              (drive with the gamepad, drive_mode 1)
+    {"cmd": "save_map", "name": "lab_2"}      save the map being scanned to maps/lab_2.yaml
     {"cmd": "stop"}                           stop the running launch
     {"cmd": "status"}                         publish robot/state again
 
 and reads robot/state (retained JSON):
-    {"state": "offline|idle|starting|running|stopping|error", "map": ..., "maps": [...],
-     "message": ..., "log": ..., "stamp": ...}
+    {"state": "offline|idle|starting|running|stopping|error", "mode": "nav|mapping|",
+     "map": ..., "maps": [...], "message": ..., "log": ..., "saving": bool,
+     "save_result": {"name", "ok", "message", "stamp"} or null, "stamp": ...}
+
+While scanning, map_stream (started by the SLAM launch) sends the map image on
+robot/scan_map and the robot pose on robot/scan_pose.
 
 Only these fixed commands are accepted; nothing from MQTT is run as a shell command.
 """
@@ -21,6 +28,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -45,6 +53,12 @@ LOG_DIR = os.path.expanduser('~/.ros/robot_manager')
 LIDAR_GLOB = '/dev/serial/by-id/*CP2102N*'
 # real_robot.launch.py starts the waypoint bridge at 14 s; until then the robot cannot take a route
 STARTUP_SECONDS = 15.0
+# slam_toolbox.launch.py starts SLAM at 5 s and the map stream at 7 s
+MAPPING_STARTUP_SECONDS = 8.0
+# New map names: letters, digits, _ and -, so the name is always a plain file name
+MAP_NAME_PATTERN = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
+SAVE_TIMEOUT = 30.0
+SAVE_ATTEMPTS = 3
 STOP_SIGINT_TIMEOUT = 20.0
 STOP_SIGTERM_TIMEOUT = 5.0
 COMMAND_QOS = 1
@@ -63,9 +77,13 @@ class RobotManager:
         self.log_path = ''
         self.stop_requested = False
         self.state = 'idle'
+        self.mode = ''
         self.current_map = ''
         self.message = ''
         self.started_at = 0.0
+        self.startup_seconds = STARTUP_SECONDS
+        self.saving = False
+        self.save_result = None
 
         self.client = mqtt.Client()
         self.client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
@@ -120,6 +138,10 @@ class RobotManager:
         log(f'Command: {command}')
         if name == 'start_nav':
             self.start_nav(command.get('map'))
+        elif name == 'start_mapping':
+            self.start_mapping()
+        elif name == 'save_map':
+            self.save_map(command.get('name'))
         elif name == 'stop':
             # Stopping waits up to ~25 s, so do it off the MQTT thread
             threading.Thread(target=self.stop_launch, daemon=True).start()
@@ -135,10 +157,13 @@ class RobotManager:
                 self.message = message
             payload = {
                 'state': self.state,
+                'mode': self.mode,
                 'map': self.current_map,
                 'maps': self.list_maps(),
                 'message': self.message,
                 'log': self.log_path,
+                'saving': self.saving,
+                'save_result': self.save_result,
                 'stamp': time.time(),
             }
         self.client.publish(MQTT_TOPICS['state'], json.dumps(payload), qos=COMMAND_QOS, retain=True)
@@ -151,31 +176,57 @@ class RobotManager:
         self.publish_state()
 
     # ---------------- launch ----------------
-    def start_nav(self, map_name):
+    def busy(self):
         with self.lock:
-            busy = self.process is not None
-        if busy:
-            self.publish_state(message='Robot is already running; stop it first')
-            return
-        maps = self.list_maps()
-        # Only a name from the maps folder is accepted, never a path from MQTT
-        if map_name not in maps:
-            self.set_state('error', f'Unknown map {map_name!r}')
-            return
+            return self.process is not None
 
+    def lidar_port(self):
         lidar_ports = sorted(glob.glob(LIDAR_GLOB))
         if not lidar_ports:
             self.set_state('error', 'LiDAR not found (/dev/serial/by-id/*CP2102N*)')
-            return
+            return None
+        return os.path.realpath(lidar_ports[0])
 
+    def start_nav(self, map_name):
+        if self.busy():
+            self.publish_state(message='Robot is already running; stop it first')
+            return
+        # Only a name from the maps folder is accepted, never a path from MQTT
+        if map_name not in self.list_maps():
+            self.set_state('error', f'Unknown map {map_name!r}')
+            return
+        port = self.lidar_port()
+        if port is None:
+            return
         command = [
             'ros2', 'launch', 'carrierbot_bringup', 'real_robot.launch.py',
             'drive_mode:=2',
             'guidance_mode:=fablab_los_pd',
-            f'serial_port:={os.path.realpath(lidar_ports[0])}',
+            f'serial_port:={port}',
             f'map:={os.path.join(self.maps_dir, map_name + ".yaml")}',
         ]
-        log_path = os.path.join(LOG_DIR, f'launch_{time.strftime("%Y%m%d_%H%M%S")}.log')
+        self.start_launch(command, 'nav', map_name, STARTUP_SECONDS, f'Starting with map {map_name}')
+
+    def start_mapping(self):
+        if self.busy():
+            self.publish_state(message='Robot is already running; stop it first')
+            return
+        port = self.lidar_port()
+        if port is None:
+            return
+        # drive_mode 1: the board takes the gamepad, so the operator drives while it scans
+        command = [
+            'ros2', 'launch', 'carrierbot_slam', 'slam_toolbox.launch.py',
+            'drive_mode:=1',
+            f'serial_port:={port}',
+            'use_rviz:=false',
+            'stream_map:=true',
+        ]
+        self.start_launch(command, 'mapping', '', MAPPING_STARTUP_SECONDS,
+                          'Starting the map scan (drive with the gamepad)')
+
+    def start_launch(self, command, mode, map_name, startup_seconds, message):
+        log_path = os.path.join(LOG_DIR, f'{mode}_{time.strftime("%Y%m%d_%H%M%S")}.log')
         log(f'Starting: {" ".join(command)}')
         log(f'Launch output: {log_path}')
         try:
@@ -191,23 +242,31 @@ class RobotManager:
             self.process = process
             self.log_file = log_file
             self.log_path = log_path
+            self.mode = mode
             self.current_map = map_name
+            self.startup_seconds = startup_seconds
             self.stop_requested = False
             self.started_at = time.time()
-        self.set_state('starting', f'Starting with map {map_name}')
+            self.save_result = None
+        self.set_state('starting', message)
 
     def watch_process(self):
         with self.lock:
             process = self.process
             state = self.state
+            mode = self.mode
             started_at = self.started_at
+            startup_seconds = self.startup_seconds
             stop_requested = self.stop_requested
         if process is None:
             return
         return_code = process.poll()
         if return_code is None:
-            if state == 'starting' and time.time() - started_at >= STARTUP_SECONDS:
-                self.set_state('running', f'Running with map {self.current_map}')
+            if state == 'starting' and time.time() - started_at >= startup_seconds:
+                if mode == 'mapping':
+                    self.set_state('running', 'Scanning: drive the robot with the gamepad')
+                else:
+                    self.set_state('running', f'Running with map {self.current_map}')
             return
         if stop_requested:
             return  # stop_launch reports idle itself
@@ -247,6 +306,7 @@ class RobotManager:
     def clear_process(self):
         with self.lock:
             self.process = None
+            self.mode = ''
             self.stop_requested = False
             if self.log_file is not None:
                 self.log_file.close()
@@ -259,6 +319,57 @@ class RobotManager:
             return ' | '.join(line.strip() for line in tail)
         except OSError:
             return ''
+
+    # ---------------- saving a scanned map ----------------
+    def save_map(self, name):
+        with self.lock:
+            scanning = (self.process is not None and self.mode == 'mapping'
+                        and self.state == 'running')
+            saving = self.saving
+        if not scanning:
+            self.finish_save(name, False, 'No map scan is running')
+            return
+        if saving:
+            self.publish_state(message='Already saving a map')
+            return
+        if not isinstance(name, str) or not MAP_NAME_PATTERN.match(name):
+            self.finish_save(name, False, 'Map name: use 1-40 letters, digits, _ or -')
+            return
+        if name in self.list_maps():
+            self.finish_save(name, False, f'A map named {name} already exists')
+            return
+        with self.lock:
+            self.saving = True
+        self.publish_state(message=f'Saving map {name}...')
+        threading.Thread(target=self.run_map_saver, args=(name,), daemon=True).start()
+
+    def run_map_saver(self, name):
+        path = os.path.join(self.maps_dir, name)
+        command = ['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', path]
+        reason = ''
+        for attempt in range(1, SAVE_ATTEMPTS + 1):
+            log(f'Saving map (attempt {attempt}): {" ".join(command)}')
+            try:
+                result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, timeout=SAVE_TIMEOUT,
+                                        universal_newlines=True)
+                lines = (result.stdout or '').strip().splitlines()
+                reason = lines[-1] if lines else f'exit code {result.returncode}'
+                if result.returncode == 0 and os.path.isfile(path + '.yaml'):
+                    self.finish_save(name, True, f'Saved map {name}')
+                    return
+            except (OSError, subprocess.TimeoutExpired) as error:
+                reason = str(error)
+            log(f'map_saver_cli failed: {reason}')
+        self.finish_save(name, False, f'Could not save map {name}: {reason}')
+
+    def finish_save(self, name, ok, message):
+        log(message)
+        with self.lock:
+            self.saving = False
+            self.save_result = {'name': name, 'ok': ok, 'message': message, 'stamp': time.time()}
+        # The maps list in the state now includes the new map
+        self.publish_state(message=message)
 
 
 def main(args=None):
