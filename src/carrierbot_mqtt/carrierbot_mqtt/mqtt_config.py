@@ -22,6 +22,7 @@ MQTT_TOPICS = {
     "state": "robot/state",  # robot_manager -> GUI (retained)
     "scan_map": "robot/scan_map",  # map_stream -> GUI: map image while scanning
     "scan_pose": "robot/scan_pose",  # map_stream -> GUI: robot pose on that map
+    "map_image": "robot/map_image",  # robot_manager -> GUI (retained): a saved map's image
 }
 
 MQTT_QOS = 0

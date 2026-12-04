@@ -10,21 +10,31 @@ The GUI then sends JSON commands on robot/cmd:
     {"cmd": "start_mapping"}                  start slam_toolbox.launch.py to scan a new map
                                               (drive with the gamepad, drive_mode 1)
     {"cmd": "save_map", "name": "lab_2"}      save the map being scanned to maps/lab_2.yaml
+    {"cmd": "get_map", "map": "lab_2"}        send that map's image on robot/map_image
     {"cmd": "stop"}                           stop the running launch
     {"cmd": "status"}                         publish robot/state again
 
 and reads robot/state (retained JSON):
-    {"state": "offline|idle|starting|running|stopping|error", "mode": "nav|mapping|",
+    {"state": "offline|idle|starting|running|stopping|error|busy", "mode": "nav|mapping|",
      "map": ..., "maps": [...], "message": ..., "log": ..., "saving": bool,
      "save_result": {"name", "ok", "message", "stamp"} or null, "stamp": ...}
 
+robot/map_image (retained JSON) holds the last map asked for, and the map of every start_nav:
+    {"name", "resolution", "origin_x", "origin_y", "encoding": "zlib",
+     "image": base64 of the zlib-compressed image file (.pgm as saved), "stamp"}
+
 While scanning, map_stream (started by the SLAM launch) sends the map image on
 robot/scan_map and the robot pose on robot/scan_pose.
+
+"busy" means a robot launch was started by hand on the Jetson (not by this program): Start is
+refused until it is stopped there, so two launches never share the LiDAR and the board.
+Maps saved by hand into the maps folder are listed within a few seconds.
 
 Only these fixed commands are accepted; nothing from MQTT is run as a shell command.
 """
 
 import argparse
+import base64
 import glob
 import json
 import os
@@ -33,9 +43,11 @@ import signal
 import subprocess
 import threading
 import time
+import zlib
 from collections import deque
 
 import paho.mqtt.client as mqtt
+import yaml
 
 from .mqtt_config import (
     MQTT_HOST,
@@ -64,6 +76,14 @@ SAVE_ATTEMPTS = 3
 STOP_SIGINT_TIMEOUT = 20.0
 STOP_SIGTERM_TIMEOUT = 5.0
 COMMAND_QOS = 1
+# A process matching this is a robot launch (nav or scan). Checked while this program runs none.
+ROBOT_PROCESS_PATTERN = re.compile(
+    r'ros2 launch carrierbot_|\b(rplidar_node|ros2_control_node|sync_slam_toolbox_node|'
+    r'async_slam_toolbox_node|fablab_guidance_node|cartographer_node)\b')
+# How often the maps folder and hand-started launches are checked
+FOLDER_CHECK_SECONDS = 2.0
+# A map image larger than this is not sent (the saved maps are 0.1-2 MB)
+MAP_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 
 
 def log(text):
@@ -86,6 +106,8 @@ class RobotManager:
         self.startup_seconds = STARTUP_SECONDS
         self.saving = False
         self.save_result = None
+        self.published_maps = None
+        self.last_check = 0.0
 
         self.client = mqtt.Client()
         self.client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
@@ -103,6 +125,52 @@ class RobotManager:
             names.append(os.path.splitext(os.path.basename(path))[0])
         return names
 
+    def map_image_payload(self, map_name):
+        """The map's .yaml values and image file, ready for robot/map_image (or an error text)."""
+        yaml_path = os.path.join(self.maps_dir, map_name + '.yaml')
+        try:
+            with open(yaml_path, 'r') as file:
+                config = yaml.safe_load(file)
+            resolution = float(config['resolution'])
+            origin_x, origin_y = float(config['origin'][0]), float(config['origin'][1])
+            image_name = str(config['image'])
+        except (OSError, yaml.YAMLError, KeyError, IndexError, TypeError, ValueError) as error:
+            return None, f'Cannot read {map_name}.yaml: {error}'
+        image_path = image_name if os.path.isabs(image_name) else os.path.join(self.maps_dir, image_name)
+        if not os.path.isfile(image_path):
+            # Some yaml files keep an absolute path from another computer; use the file next to it
+            image_path = os.path.join(self.maps_dir, os.path.basename(image_name))
+        try:
+            if os.path.getsize(image_path) > MAP_IMAGE_MAX_BYTES:
+                return None, f'Map image {image_path} is too large to send'
+            with open(image_path, 'rb') as file:
+                image = file.read()
+        except OSError as error:
+            return None, f'Cannot read the map image: {error}'
+        return {
+            'name': map_name,
+            'resolution': resolution,
+            'origin_x': origin_x,
+            'origin_y': origin_y,
+            'encoding': 'zlib',
+            'image': base64.b64encode(zlib.compress(image, 6)).decode('ascii'),
+            'stamp': time.time(),
+        }, ''
+
+    def publish_map_image(self, map_name):
+        # Only a name from the maps folder is accepted, never a path from MQTT
+        if map_name not in self.list_maps():
+            self.publish_state(message=f'Unknown map {map_name!r}')
+            return
+        payload, error = self.map_image_payload(map_name)
+        if payload is None:
+            log(error)
+            self.publish_state(message=error)
+            return
+        text = json.dumps(payload)
+        log(f'Map image {map_name}: {len(text) // 1024} kB on {MQTT_TOPICS["map_image"]}')
+        self.client.publish(MQTT_TOPICS['map_image'], text, qos=COMMAND_QOS, retain=True)
+
     # ---------------- MQTT ----------------
     def run(self):
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -113,6 +181,9 @@ class RobotManager:
             while True:
                 time.sleep(0.5)
                 self.watch_process()
+                if time.time() - self.last_check >= FOLDER_CHECK_SECONDS:
+                    self.last_check = time.time()
+                    self.watch_outside()
         except KeyboardInterrupt:
             log('Ctrl+C: stopping the launch and exiting')
         finally:
@@ -144,6 +215,8 @@ class RobotManager:
             self.start_mapping()
         elif name == 'save_map':
             self.save_map(command.get('name'))
+        elif name == 'get_map':
+            self.publish_map_image(command.get('map'))
         elif name == 'stop':
             # Stopping waits up to ~25 s, so do it off the MQTT thread
             threading.Thread(target=self.stop_launch, daemon=True).start()
@@ -154,14 +227,16 @@ class RobotManager:
             self.publish_state(message=f'Unknown command {name!r}')
 
     def publish_state(self, message=None):
+        maps = self.list_maps()
         with self.lock:
+            self.published_maps = maps
             if message is not None:
                 self.message = message
             payload = {
                 'state': self.state,
                 'mode': self.mode,
                 'map': self.current_map,
-                'maps': self.list_maps(),
+                'maps': maps,
                 'message': self.message,
                 'log': self.log_path,
                 'saving': self.saving,
@@ -182,6 +257,49 @@ class RobotManager:
         with self.lock:
             return self.process is not None
 
+    def hand_started_launch(self):
+        """Command line of a robot launch not started by this program, else ''."""
+        with self.lock:
+            own_group = self.process.pid if self.process is not None else None
+        try:
+            output = subprocess.run(['ps', '-eo', 'pgid=,args='], capture_output=True, text=True,
+                                    timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+        for line in output.splitlines():
+            group, _, args = line.strip().partition(' ')
+            if own_group is not None and group == str(own_group):
+                continue
+            if ROBOT_PROCESS_PATTERN.search(args):
+                return args.strip()
+        return ''
+
+    def refuse_if_hand_started(self):
+        """True (and state busy) when a hand-started launch is running."""
+        other = self.hand_started_launch()
+        if other:
+            self.set_state('busy', f'Started by hand on the Jetson, stop it there first: {other[:120]}')
+        return bool(other)
+
+    def watch_outside(self):
+        """Show a launch started by hand as busy, and list maps saved by hand."""
+        if not self.busy():
+            other = self.hand_started_launch()
+            with self.lock:
+                state = self.state
+            if other and state != 'busy':
+                log(f'Launch started by hand: {other}')
+                self.set_state('busy', f'Started by hand on the Jetson, stop it there first: {other[:120]}')
+                return
+            if not other and state == 'busy':
+                self.set_state('idle', 'Robot stopped')
+                return
+        with self.lock:
+            published = self.published_maps
+        if published is not None and self.list_maps() != published:
+            log('Maps folder changed')
+            self.publish_state()
+
     def lidar_port(self):
         lidar_ports = sorted(glob.glob(LIDAR_GLOB))
         if not lidar_ports:
@@ -192,6 +310,8 @@ class RobotManager:
     def start_nav(self, map_name):
         if self.busy():
             self.publish_state(message='Robot is already running; stop it first')
+            return
+        if self.refuse_if_hand_started():
             return
         # Only a name from the maps folder is accepted, never a path from MQTT
         if map_name not in self.list_maps():
@@ -208,10 +328,14 @@ class RobotManager:
             f'map:={os.path.join(self.maps_dir, map_name + ".yaml")}',
         ]
         self.start_launch(command, 'nav', map_name, STARTUP_SECONDS, f'Starting with map {map_name}')
+        # Every GUI then shows the map the robot runs on
+        self.publish_map_image(map_name)
 
     def start_mapping(self):
         if self.busy():
             self.publish_state(message='Robot is already running; stop it first')
+            return
+        if self.refuse_if_hand_started():
             return
         port = self.lidar_port()
         if port is None:
