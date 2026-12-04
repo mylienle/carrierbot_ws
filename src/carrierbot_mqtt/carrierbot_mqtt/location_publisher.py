@@ -13,6 +13,7 @@ import paho.mqtt.client as mqtt
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from .mqtt_config import (
     MQTT_HOST,
@@ -39,7 +40,10 @@ class LocationPublisher(Node):
             PoseWithCovarianceStamped,
             "/amcl_pose",
             self._amcl_pose_callback,
-            10,
+            # AMCL latches its pose and sends it again only after the robot moves; this node
+            # starts after AMCL, so a volatile subscription never got a pose for a robot at rest
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       reliability=ReliabilityPolicy.RELIABLE),
         )
         # AMCL may only publish a pose after its first scan update. Forward the
         # operator's RViz initial pose as an immediate, safe fallback so the

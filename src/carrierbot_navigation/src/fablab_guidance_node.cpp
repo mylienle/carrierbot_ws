@@ -242,8 +242,11 @@ public:
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
     cmd_publisher_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
     arrival_publisher_ = create_publisher<std_msgs::msg::Bool>("/fablab_arrival", 10);
+    // AMCL publishes /amcl_pose latched (transient local) and only again after the robot moves.
+    // This node starts ~10 s after AMCL sets its initial pose, so a volatile subscription missed
+    // that one message and the robot waited for a pose forever (fablab_new, 04/12)
     pose_subscription_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
-      pose_topic_, 10,
+      pose_topic_, rclcpp::QoS(1).transient_local().reliable(),
       std::bind(&FablabGuidanceNode::poseCallback, this, std::placeholders::_1));
     initial_pose_subscription_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
       initial_pose_topic_, 10,
